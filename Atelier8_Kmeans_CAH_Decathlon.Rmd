@@ -1,0 +1,484 @@
+---
+title: "Atelier 8 – ACP, K-Means et CAH"
+subtitle: "Profilage et segmentation des athlètes – jeu de données decathlon"
+author: "Yacine Lezoul"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+  pdf_document:
+    toc: true
+    number_sections: true
+lang: fr
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 7, fig.height = 4.5)
+```
+
+# Introduction
+
+La direction technique d'un centre national d'entraînement souhaite mieux connaître les profils
+de ses décathloniens pour individualiser leur préparation. L'ACP ayant déjà été réalisée sur le
+jeu de données `decathlon`, ce travail la prolonge par une **classification non supervisée** :
+
+1. K-Means sur les variables initiales standardisées ;
+2. K-Means sur les coordonnées factorielles de l'ACP ;
+3. CAH (Ward) sur les variables initiales standardisées ;
+4. CAH (Ward) sur les coordonnées factorielles de l'ACP.
+
+Les quatre partitions sont ensuite comparées (inertie, silhouette, indice de Rand ajusté) puis
+traduites en profils sportifs et en recommandations.
+
+```{r packages}
+library(FactoMineR)   # PCA(), jeu de données decathlon
+library(factoextra)   # fviz_*()
+library(cluster)      # silhouette(), clusGap()
+library(mclust)       # adjustedRandIndex()
+```
+
+# Partie 1 – Acquis exploratoires et préparation
+
+```{r donnees}
+data(decathlon)
+dim(decathlon)
+str(decathlon)
+sum(is.na(decathlon))     # valeurs manquantes
+```
+
+```{r variables}
+actives <- names(decathlon)[1:10]   # les 10 épreuves
+supp    <- names(decathlon)[11:13]  # Rank, Points, Competition
+X <- decathlon[, actives]
+summary(X)
+round(apply(X, 2, sd), 2)           # écarts-types très différents
+```
+
+> Selon la version de FactoMineR, les épreuves de course s'appellent `X100m` ou `100m`.
+> Le code utilise les positions (colonnes 1 à 10) pour fonctionner dans les deux cas.
+
+```{r correlations, fig.height=5}
+round(cor(X), 2)
+```
+
+**Constats déterminants avant la segmentation**
+
+- Le jeu contient bien **`r nrow(decathlon)` athlètes**, 10 variables actives et 3 variables
+  supplémentaires, sans valeur manquante.
+- `Rank`, `Points` et `Competition` sont **exclues** des distances : `Points` est une fonction
+  directe des 10 épreuves et `Rank` en découle, les inclure serait une fuite d'information.
+  Elles servent uniquement à interpréter les groupes après coup.
+- Les épreuves sont mesurées dans des unités et des ordres de grandeur différents (secondes,
+  mètres ; l'écart-type du 1500 m dépasse de loin celui du saut en hauteur). Sans
+  **standardisation**, la distance euclidienne serait dominée par les épreuves les plus
+  dispersées.
+- Les corrélations retrouvent les familles vues en ACP : vitesse (100 m, 110 m haies, 400 m)
+  fortement liée au saut en longueur (corrélation négative car un temps bas est une bonne
+  performance), lancers (poids, disque) corrélés entre eux, et un 1500 m (endurance) peu lié
+  au reste.
+- **Sens de lecture** : pour les courses, un temps plus faible est meilleur ; pour les sauts et
+  lancers, une valeur plus élevée est meilleure.
+
+# Partie 2 – Bilan de l'ACP en vue du clustering
+
+L'ACP est **normée** (variables centrées réduites) pour la même raison d'unités hétérogènes.
+
+```{r acp}
+acp <- PCA(decathlon, quanti.sup = 11:12, quali.sup = 13, graph = FALSE)
+round(acp$eig, 2)
+```
+
+```{r eig}
+fviz_eig(acp, addlabels = TRUE, main = "Éboulis des valeurs propres")
+```
+
+```{r choix-axes}
+q <- sum(acp$eig[, "eigenvalue"] > 1)   # critère de Kaiser
+q
+inertie_q <- acp$eig[q, "cumulative percentage of variance"]
+```
+
+On retient **`r q` axes** (critère de Kaiser : valeur propre > 1), qui résument
+**`r round(inertie_q, 1)` %** de l'inertie totale. Le coude de l'éboulis se situe aussi autour
+du 4e axe.
+
+```{r var-plot, fig.height=5}
+fviz_pca_var(acp, col.var = "cos2", repel = TRUE,
+             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"))
+round(acp$var$coord[, 1:q], 2)
+round(acp$var$cos2[, 1:2], 2)
+```
+
+```{r contrib, fig.height=3.5}
+fviz_contrib(acp, choice = "var", axes = 1)
+fviz_contrib(acp, choice = "var", axes = 2)
+```
+
+**Signification sportive des axes retenus**
+
+- **Dim 1 – vitesse / performance générale** : 100 m, 110 m haies, 400 m (coordonnées
+  négatives) opposés au saut en longueur, au poids et à la hauteur. Un athlète à droite de
+  l'axe est rapide et bon sauteur.
+- **Dim 2 – puissance / lancers** : poids et disque, avec le 400 m et le 1500 m. Elle oppose
+  les profils puissants (mais plus lents sur le tour de piste) aux profils plus légers.
+- **Dim 3 – endurance et perche** : 1500 m et saut à la perche.
+- **Dim 4 – javelot et perche**.
+
+La perche, le javelot et le 1500 m ont un cos² faible sur le plan (Dim 1, Dim 2) : ils ne sont
+bien représentés que sur les axes 3 et 4. C'est pourquoi on conserve 4 axes et non 2.
+
+```{r ind-plot, fig.height=5}
+fviz_pca_ind(acp, habillage = 13, repel = TRUE, addEllipses = TRUE)
+round(acp$quanti.sup$coord[, 1:2], 2)
+```
+
+**Variables supplémentaires** : `Points` est très corrélée à l'axe 1 et `Rank` en sens opposé ;
+l'axe 1 est donc un axe de « niveau global ». Les athlètes des Jeux Olympiques se placent en
+moyenne plus à droite que ceux du Decastar.
+
+```{r coord-fact}
+F_acp <- acp$ind$coord[, 1:q]   # coordonnées factorielles retenues
+```
+
+# Partie 3 – K-Means sur les variables initiales standardisées
+
+```{r scale}
+Xs <- scale(X)                  # centrage-réduction
+round(colMeans(Xs), 10)[1:3]; apply(Xs, 2, sd)[1:3]
+```
+
+## Choix du nombre de groupes K
+
+```{r choix-k-init, fig.height=3.5}
+set.seed(123)
+fviz_nbclust(Xs, kmeans, method = "wss", k.max = 6, nstart = 50) +
+  ggplot2::labs(title = "Méthode du coude")
+fviz_nbclust(Xs, kmeans, method = "silhouette", k.max = 6, nstart = 50) +
+  ggplot2::labs(title = "Silhouette moyenne")
+set.seed(123)
+gap_init <- clusGap(Xs, FUN = kmeans, nstart = 25, K.max = 6, B = 100)
+fviz_gap_stat(gap_init)
+```
+
+```{r criteres-init}
+criteres <- function(M, ks = 2:6) {
+  t(sapply(ks, function(k) {
+    set.seed(123)
+    km <- kmeans(M, centers = k, nstart = 50)
+    c(K = k,
+      inter_sur_total = km$betweenss / km$totss,
+      silhouette = mean(silhouette(km$cluster, dist(M))[, 3]))
+  }))
+}
+round(criteres(Xs), 3)
+```
+
+**Choix : K = 3.** Les critères ne convergent pas : la silhouette reste basse pour tous les K
+(structure peu marquée, ce qui est attendu chez des décathloniens qui sont tous polyvalents),
+la statistique Gap ne détecte pas de rupture nette et le coude est progressif. On retient
+**K = 3**, qui apporte un gain d'inertie expliquée net par rapport à K = 2 tout en restant
+lisible pour un entraîneur sur 41 athlètes. `set.seed()` et `nstart = 50` garantissent un
+résultat reproductible et stable.
+
+```{r km-init}
+K <- 3
+set.seed(123)
+km_init <- kmeans(Xs, centers = K, nstart = 50)
+
+# Renumérotation : groupe 1 = meilleur total de points moyen (lecture plus simple)
+renum <- function(cl) {
+  ordre <- order(tapply(decathlon$Points, cl, mean), decreasing = TRUE)
+  match(cl, ordre)
+}
+cl_km_init <- renum(km_init$cluster)
+table(cl_km_init)
+```
+
+```{r centres-init}
+round(aggregate(as.data.frame(Xs), list(Groupe = cl_km_init), mean), 2)
+```
+
+```{r qualite-init}
+R2_km_init  <- km_init$betweenss / km_init$totss
+sil_km_init <- silhouette(cl_km_init, dist(Xs))
+c(inter_sur_total = R2_km_init, silhouette_moyenne = mean(sil_km_init[, 3]))
+fviz_silhouette(sil_km_init, print.summary = FALSE)
+fviz_cluster(list(data = Xs, cluster = cl_km_init), repel = TRUE,
+             ellipse.type = "convex", main = "K-Means – variables initiales")
+```
+
+La partition explique **`r round(100 * R2_km_init, 1)` %** de l'inertie totale avec une
+silhouette moyenne de **`r round(mean(sil_km_init[, 3]), 3)`** : les groupes sont réels mais se
+chevauchent.
+
+**Pourquoi `nstart` est crucial ?** K-Means part de centres tirés au hasard et converge vers un
+minimum *local* de l'inertie intra-classe. Avec plusieurs initialisations, R garde la meilleure
+solution (inertie intra minimale), ce qui rend le résultat plus stable et moins dépendant du
+hasard.
+
+**Avantages et limites sur 10 variables corrélées** : on garde toute l'information, sans choix
+d'axes. Mais les épreuves corrélées (100 m, 110 m haies, longueur, 400 m) pèsent plusieurs fois
+la même dimension « vitesse » dans la distance, et le bruit propre à chaque épreuve brouille la
+séparation des groupes.
+
+# Partie 4 – K-Means après ACP (coordonnées factorielles)
+
+```{r choix-k-acp, fig.height=3.5}
+round(criteres(F_acp), 3)
+set.seed(123)
+fviz_nbclust(F_acp, kmeans, method = "silhouette", k.max = 6, nstart = 50)
+```
+
+```{r km-acp}
+set.seed(123)
+km_acp <- kmeans(F_acp, centers = K, nstart = 50)
+cl_km_acp <- renum(km_acp$cluster)
+table(cl_km_acp)
+round(aggregate(as.data.frame(F_acp), list(Groupe = cl_km_acp), mean), 2)
+
+R2_km_acp  <- km_acp$betweenss / km_acp$totss
+sil_km_acp <- silhouette(cl_km_acp, dist(F_acp))
+c(inter_sur_total = R2_km_acp, silhouette_moyenne = mean(sil_km_acp[, 3]))
+fviz_cluster(list(data = F_acp[, 1:2], cluster = cl_km_acp), repel = TRUE,
+             ellipse.type = "convex", main = "K-Means – plan factoriel (Dim 1, Dim 2)")
+```
+
+```{r comp-km}
+table(Init = cl_km_init, ACP = cl_km_acp)
+adjustedRandIndex(cl_km_init, cl_km_acp)
+```
+
+L'indice de Rand ajusté vaut **`r round(adjustedRandIndex(cl_km_init, cl_km_acp), 2)`** : avec
+K = 3, les deux K-Means affectent les athlètes de façon (quasi) identique. La silhouette est plus
+élevée dans l'espace factoriel (`r round(mean(sil_km_acp[, 3]), 3)` contre
+`r round(mean(sil_km_init[, 3]), 3)`), car les distances y sont calculées sans le bruit des
+derniers axes.
+
+**Différence géométrique** : sur les variables standardisées, la distance est calculée dans un
+espace à 10 dimensions dont plusieurs sont redondantes. Sur les premiers axes, on travaille dans
+un sous-espace de dimensions orthogonales (non corrélées), ordonnées par variance décroissante.
+Avec les 10 axes, les distances seraient exactement les mêmes ; seule la troncature change le
+résultat.
+
+**Effet de l'élimination des derniers axes** : on retire la variance résiduelle (bruit,
+particularités d'une seule épreuve). K-Means se concentre sur la structure principale, ce qui
+améliore la séparation apparente, au risque de négliger une épreuve mal représentée sur les axes
+retenus.
+
+# Partie 5 – CAH sur les variables initiales standardisées
+
+```{r cah-init, fig.height=5}
+d_init   <- dist(Xs, method = "euclidean")
+cah_init <- hclust(d_init, method = "ward.D2")
+fviz_dend(cah_init, k = K, rect = TRUE, cex = 0.6,
+          main = "CAH (Ward.D2) – variables initiales")
+```
+
+```{r hauteurs-init, fig.height=3.5}
+h_init <- rev(cah_init$height)[1:10]
+round(h_init, 2)
+plot(1:10, h_init, type = "b", pch = 19, xlab = "Nombre de classes après la coupure - 1",
+     ylab = "Hauteur de fusion", main = "Sauts d'inertie (CAH initiale)")
+sapply(2:6, function(k) round(mean(silhouette(cutree(cah_init, k), d_init)[, 3]), 3))
+```
+
+```{r coupe-init}
+cl_cah_init <- renum(cutree(cah_init, k = K))
+table(cl_cah_init)
+sil_cah_init <- silhouette(cl_cah_init, d_init)
+mean(sil_cah_init[, 3])
+round(aggregate(as.data.frame(Xs), list(Groupe = cl_cah_init), mean), 2)
+```
+
+On coupe en **K = 3** classes : les dernières fusions (hauteurs `r round(h_init[1], 1)`,
+`r round(h_init[2], 1)`, `r round(h_init[3], 1)`) décroissent régulièrement, sans saut
+spectaculaire : l'arbre ne désigne pas un nombre de classes évident. On retient donc 3 classes,
+cohérent avec K-Means et interprétable, en gardant en tête que la structure est faible.
+
+**Pourquoi Ward ?** À chaque étape, Ward fusionne les deux classes dont l'union augmente le moins
+l'inertie intra-classe. Il produit des groupes compacts et de tailles équilibrées, et il est
+cohérent avec K-Means (même critère d'inertie). Le lien simple crée des chaînes, le lien complet
+est sensible aux points extrêmes. Dans R, `ward.D2` applique correctement le critère sur les
+distances euclidiennes (`ward.D` suppose des distances déjà au carré).
+
+**Lecture des hauteurs** : plus une fusion est haute, plus les deux groupes réunis sont
+différents. On coupe juste sous un grand saut de hauteur, là où une fusion supplémentaire ferait
+perdre beaucoup d'inertie inter-classes.
+
+# Partie 6 – CAH après ACP
+
+```{r cah-acp, fig.height=5}
+d_acp   <- dist(F_acp)
+cah_acp <- hclust(d_acp, method = "ward.D2")
+fviz_dend(cah_acp, k = K, rect = TRUE, cex = 0.6,
+          main = "CAH (Ward.D2) – coordonnées factorielles")
+round(rev(cah_acp$height)[1:10], 2)
+sapply(2:6, function(k) round(mean(silhouette(cutree(cah_acp, k), d_acp)[, 3]), 3))
+```
+
+```{r coupe-acp}
+cl_cah_acp <- renum(cutree(cah_acp, k = K))
+table(cl_cah_acp)
+sil_cah_acp <- silhouette(cl_cah_acp, d_acp)
+mean(sil_cah_acp[, 3])
+table(CAH_init = cl_cah_init, CAH_ACP = cl_cah_acp)
+adjustedRandIndex(cl_cah_init, cl_cah_acp)
+```
+
+```{r changeurs}
+change <- rownames(decathlon)[cl_cah_init != cl_cah_acp]
+change
+round(acp$ind$coord[change, 1:5], 2)
+```
+
+L'accord entre les deux CAH est faible (ARI =
+`r round(adjustedRandIndex(cl_cah_init, cl_cah_acp), 2)`). Les athlètes qui changent de groupe
+sont ceux situés à la frontière entre deux profils : leur position dépend des petites
+différences portées par les axes 5 à 10, présentes dans la première CAH et supprimées dans la
+seconde. La CAH étant gloutonne (une fusion n'est jamais remise en cause), une différence au
+début de l'arbre se propage jusqu'à la coupure.
+
+Le dendrogramme après ACP est un peu plus lisible (moins de bruit), mais ses sauts restent
+modestes : la structure en groupes du décathlon est faible quelle que soit la méthode.
+
+# Partie 7 – Comparaison des quatre approches
+
+```{r tableau}
+partitions <- list(`K-Means init` = cl_km_init, `K-Means ACP` = cl_km_acp,
+                   `CAH init` = cl_cah_init, `CAH ACP` = cl_cah_acp)
+r2 <- function(M, cl) {           # part d'inertie inter-classes
+  M <- as.matrix(M); g <- colMeans(M)
+  tot <- sum(sweep(M, 2, g)^2)
+  inter <- sum(sapply(split(as.data.frame(M), cl), function(s)
+    nrow(s) * sum((colMeans(s) - g)^2)))
+  inter / tot
+}
+synthese <- data.frame(
+  Approche = names(partitions),
+  Espace   = c("Variables standardisées", "Coordonnées factorielles",
+               "Variables standardisées", "Coordonnées factorielles"),
+  Methode  = c("K-Means", "K-Means", "CAH Ward", "CAH Ward"),
+  K        = K,
+  Inertie_inter_pct = round(100 * c(r2(Xs, cl_km_init), r2(F_acp, cl_km_acp),
+                                    r2(Xs, cl_cah_init), r2(F_acp, cl_cah_acp)), 1),
+  Silhouette = round(c(mean(sil_km_init[, 3]), mean(sil_km_acp[, 3]),
+                       mean(sil_cah_init[, 3]), mean(sil_cah_acp[, 3])), 3)
+)
+synthese
+```
+
+```{r ari}
+ari <- outer(seq_along(partitions), seq_along(partitions),
+             Vectorize(function(i, j) adjustedRandIndex(partitions[[i]], partitions[[j]])))
+dimnames(ari) <- list(names(partitions), names(partitions))
+round(ari, 2)
+```
+
+```{r mal-classes}
+sapply(list(km_init = sil_km_init, km_acp = sil_km_acp,
+            cah_init = sil_cah_init, cah_acp = sil_cah_acp),
+       function(s) sum(s[, 3] < 0))   # athlètes à silhouette négative
+```
+
+```{r noyau}
+noyau <- rownames(decathlon)[cl_km_init == cl_km_acp &
+                             cl_km_init == cl_cah_init &
+                             cl_km_init == cl_cah_acp]
+length(noyau); noyau
+```
+
+**Lecture** :
+
+- Les deux K-Means donnent la même partition et la meilleure inertie inter-classes ;
+  K-Means optimise directement ce critère, la CAH seulement étape par étape.
+- La silhouette est meilleure dans l'espace factoriel pour les deux méthodes.
+- Les « noyaux durs » listés ci-dessus sont les athlètes toujours regroupés ensemble : ce sont
+  les profils les plus nets.
+
+**Interpréter la silhouette** : proche de 1, l'athlète est bien au centre de son groupe et loin
+des autres ; proche de 0, il est à la frontière entre deux groupes ; négative, il est en moyenne
+plus proche d'un autre groupe (probablement mal classé).
+
+**Bien séparé ne veut pas dire pertinent** : une partition peut avoir une bonne silhouette en
+isolant 2 ou 3 athlètes atypiques, ce qui n'aide pas un entraîneur. La pertinence métier exige
+des groupes de taille utile, interprétables en termes d'épreuves et qui débouchent sur des
+actions d'entraînement.
+
+# Partie 8 – Interprétation métier et recommandations
+
+On retient la partition **K-Means sur les coordonnées factorielles** (identique à K-Means sur
+variables initiales), pour sa meilleure qualité et sa stabilité.
+
+```{r profils}
+cl <- cl_km_acp
+moy <- aggregate(X, list(Groupe = cl), mean)
+round(moy, 2)
+round(aggregate(X, list(Groupe = cl), sd), 2)
+round(aggregate(as.data.frame(Xs), list(Groupe = cl), mean), 2)
+```
+
+```{r supp}
+aggregate(decathlon[, c("Points", "Rank")], list(Groupe = cl), mean)
+table(Groupe = cl, Competition = decathlon$Competition)
+split(rownames(decathlon), cl)
+```
+
+```{r boxplot-points, fig.height=3.5}
+boxplot(decathlon$Points ~ cl, col = c("#2E86AB", "#F6AE2D", "#E4572E"),
+        xlab = "Groupe", ylab = "Points", main = "Total de points par groupe")
+```
+
+## Profils d'athlètes
+
+*(Les moyennes standardisées ci-dessus : 0 = moyenne du jeu de données ; pour les courses, une
+valeur négative = plus rapide que la moyenne.)*
+
+- **Groupe 1 – « Polyvalents complets » (élite)** : les plus rapides (100 m, 110 m haies,
+  400 m), les meilleurs en longueur, hauteur, poids et disque. Ils ont le total de points le plus
+  élevé et le meilleur rang moyen. Point faible
+  relatif : le 1500 m, proche de la moyenne voire un peu lent.
+- **Groupe 2 – « Endurants légers »** : nettement meilleurs que la moyenne au 1500 m et un peu
+  au 400 m, mais en retrait sur les lancers (poids, disque) et la hauteur. Niveau global
+  intermédiaire.
+- **Groupe 3 – « Profils à développer en vitesse »** : temps élevés sur 100 m, 400 m et 110 m
+  haies, saut en longueur faible, 1500 m lent. Total de points le plus bas et rang moyen le moins
+  bon.
+
+La répartition Decastar / Jeux Olympiques est proche dans les trois groupes (environ deux tiers
+d'olympiques partout, comme dans l'ensemble du jeu) : les groupes traduisent des profils
+d'athlètes et non le type de compétition.
+
+## Recommandations
+
+| Profil | Forces | Potentiel d'amélioration | Axes de travail |
+|---|---|---|---|
+| 1 – Polyvalents complets | Vitesse, sauts, lancers | 1500 m | Entretenir la vitesse, ajouter un bloc d'endurance aérobie spécifique pour sécuriser la fin de décathlon |
+| 2 – Endurants légers | 1500 m, 400 m | Poids, disque, hauteur | Musculation (force maximale et explosive), technique de lancer, pliométrie pour la hauteur |
+| 3 – À développer en vitesse | Lancers et perche dans la moyenne | Sprints, haies, longueur, 1500 m | Vitesse et technique de course (haies), travail de détente, développement aérobie progressif |
+
+Ces recommandations s'appuient sur les moyennes de chaque groupe ; elles restent des pistes et ne
+remplacent pas l'évaluation individuelle d'un entraîneur.
+
+## Recommandation finale
+
+Je recommande à la direction technique la **segmentation en 3 groupes par K-Means sur les 4
+premiers axes de l'ACP** :
+
+- c'est la partition de meilleure qualité statistique (inertie inter-classes et silhouette
+  les plus élevées des quatre approches) ;
+- elle est stable : K-Means sur les variables initiales donne exactement les mêmes groupes ;
+- ses trois profils se lisent directement en termes d'épreuves et se relient au niveau de
+  performance (Points, Rank), ce qui permet d'organiser des groupes d'entraînement.
+
+Limite à garder en tête : les silhouettes restent modestes. Les athlètes à faible silhouette
+sont des profils mixtes ; leur rattachement doit être confirmé par l'entraîneur.
+
+# Annexe – Informations de session
+
+```{r session}
+sessionInfo()
+```
