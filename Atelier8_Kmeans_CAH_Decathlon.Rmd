@@ -1,24 +1,34 @@
 ---
-title: "Atelier 8 – ACP, K-Means et CAH"
-subtitle: "Profilage et segmentation des athlètes – jeu de données decathlon"
+title: "Atelier 8 : ACP, K-Means et CAH avec R"
+subtitle: "Profilage et segmentation des athlètes : jeu de données decathlon (FactoMineR)"
 author: "Yacine Lezoul"
-date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
 output:
   html_document:
     toc: true
     toc_float: true
+    toc_depth: 3
     number_sections: true
+    theme: flatly
+    highlight: tango
     df_print: kable
-  pdf_document:
-    toc: true
-    number_sections: true
-lang: fr
+    code_folding: show
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
-                      fig.align = "center", fig.width = 7, fig.height = 4.5)
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5.5
+)
+options(OutDec = ",")  # Virgule décimale (rédaction en français)
 ```
+
+**Cours :** Science des données appliquées, Collège La Cité
+**Professeur :** Nacereddine Benzebouchi
 
 # Introduction
 
@@ -41,108 +51,77 @@ library(cluster)      # silhouette(), clusGap()
 library(mclust)       # adjustedRandIndex()
 ```
 
-# Partie 1 – Acquis exploratoires et préparation
+# Partie 1 : Reprise des acquis et préparation
+
+L'exploration et l'ACP ont déjà été réalisées dans l'atelier précédent (*Atelier pratique : ACP
+avec R*, 27 novembre 2026). On ne les refait pas : on recharge seulement les données et l'objet
+`res.pca` avec exactement les mêmes paramètres, pour pouvoir poursuivre.
 
 ```{r donnees}
-data(decathlon)
-dim(decathlon)
-str(decathlon)
-sum(is.na(decathlon))     # valeurs manquantes
-```
+data("decathlon")
+dim(decathlon)            # 41 athlètes, 13 variables
+sum(is.na(decathlon))     # aucune valeur manquante
 
-```{r variables}
 actives <- names(decathlon)[1:10]   # les 10 épreuves
-supp    <- names(decathlon)[11:13]  # Rank, Points, Competition
 X <- decathlon[, actives]
-summary(X)
-round(apply(X, 2, sd), 2)           # écarts-types très différents
+round(apply(X, 2, sd), 2)           # échelles très différentes
 ```
 
-> Selon la version de FactoMineR, les épreuves de course s'appellent `X100m` ou `100m`.
-> Le code utilise les positions (colonnes 1 à 10) pour fonctionner dans les deux cas.
-
-```{r correlations, fig.height=5}
-round(cor(X), 2)
+```{r acp}
+# ACP identique à l'atelier précédent
+res.pca <- PCA(
+  decathlon,
+  scale.unit = TRUE,   # ACP normée
+  quanti.sup = 11:12,  # Rank et Points
+  quali.sup  = 13,     # Competition
+  graph      = FALSE
+)
 ```
 
 **Constats déterminants avant la segmentation**
 
-- Le jeu contient bien **`r nrow(decathlon)` athlètes**, 10 variables actives et 3 variables
-  supplémentaires, sans valeur manquante.
-- `Rank`, `Points` et `Competition` sont **exclues** des distances : `Points` est une fonction
-  directe des 10 épreuves et `Rank` en découle, les inclure serait une fuite d'information.
-  Elles servent uniquement à interpréter les groupes après coup.
-- Les épreuves sont mesurées dans des unités et des ordres de grandeur différents (secondes,
-  mètres ; l'écart-type du 1500 m dépasse de loin celui du saut en hauteur). Sans
-  **standardisation**, la distance euclidienne serait dominée par les épreuves les plus
-  dispersées.
-- Les corrélations retrouvent les familles vues en ACP : vitesse (100 m, 110 m haies, 400 m)
-  fortement liée au saut en longueur (corrélation négative car un temps bas est une bonne
-  performance), lancers (poids, disque) corrélés entre eux, et un 1500 m (endurance) peu lié
-  au reste.
+- **Variables actives seulement** : `Rank`, `Points` et `Competition` sont exclues des
+  distances. `Points` et `Rank` sont dérivés des 10 épreuves (fuite d'information) ; elles
+  serviront uniquement à interpréter les groupes.
+- **Standardisation obligatoire** : les épreuves sont en secondes et en mètres, avec des
+  écarts-types très différents (ci-dessus). Sans `scale()`, la distance euclidienne serait
+  dominée par les épreuves les plus dispersées (1500 m, 400 m, lancers).
+- **Épreuves corrélées** : l'ACP a montré un bloc vitesse/sauts (100 m, 110 m haies, longueur,
+  400 m), un bloc lancers (poids, disque) et un 1500 m indépendant. Dans l'espace des 10
+  variables, la dimension « vitesse » compte donc plusieurs fois dans la distance.
 - **Sens de lecture** : pour les courses, un temps plus faible est meilleur ; pour les sauts et
   lancers, une valeur plus élevée est meilleure.
 
-# Partie 2 – Bilan de l'ACP en vue du clustering
+> Selon la version de FactoMineR, les courses s'appellent `X100m` ou `100m` : le code utilise
+> les positions des colonnes (1 à 10) pour fonctionner dans les deux cas.
 
-L'ACP est **normée** (variables centrées réduites) pour la même raison d'unités hétérogènes.
+# Partie 2 : Bilan de l'ACP en vue du clustering
 
-```{r acp}
-acp <- PCA(decathlon, quanti.sup = 11:12, quali.sup = 13, graph = FALSE)
-round(acp$eig, 2)
-```
+Rappel des conclusions de l'atelier ACP :
 
-```{r eig}
-fviz_eig(acp, addlabels = TRUE, main = "Éboulis des valeurs propres")
-```
+| Élément | Conclusion retenue |
+|---|---|
+| Standardisation | ACP normée, car les unités sont hétérogènes |
+| Nombre d'axes | **4 axes** (critère de Kaiser), soit `r round(res.pca$eig[4, 3], 1)` % de l'inertie ; le plan 1-2 n'en garde que `r round(res.pca$eig[2, 3], 1)` % |
+| Dim 1 | Performance globale, vitesse et explosivité (100 m, haies, longueur, 400 m, poids, hauteur) |
+| Dim 2 | Puissance de lancer contre endurance (disque, poids, 400 m, 1500 m) |
+| Dim 3 | Endurance et technique de la perche (1500 m, perche) |
+| Dim 4 | Épreuves techniques spécifiques (javelot, perche) |
+| Mal représentées sur le plan 1-2 | Perche, javelot, 1500 m : d'où l'intérêt de garder 4 axes |
+| Variables supplémentaires | `Points` quasi confondu avec Dim 1 (r = `r round(res.pca$quanti.sup$cor["Points", 1], 2)`), `Rank` à l'opposé ; pas de différence significative entre Decastar et Jeux olympiques |
+| Athlètes remarquables | Élite : Karpov, Sebrle, Clay |
 
-```{r choix-axes}
-q <- sum(acp$eig[, "eigenvalue"] > 1)   # critère de Kaiser
-q
-inertie_q <- acp$eig[q, "cumulative percentage of variance"]
-```
-
-On retient **`r q` axes** (critère de Kaiser : valeur propre > 1), qui résument
-**`r round(inertie_q, 1)` %** de l'inertie totale. Le coude de l'éboulis se situe aussi autour
-du 4e axe.
-
-```{r var-plot, fig.height=5}
-fviz_pca_var(acp, col.var = "cos2", repel = TRUE,
-             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"))
-round(acp$var$coord[, 1:q], 2)
-round(acp$var$cos2[, 1:2], 2)
-```
-
-```{r contrib, fig.height=3.5}
-fviz_contrib(acp, choice = "var", axes = 1)
-fviz_contrib(acp, choice = "var", axes = 2)
-```
-
-**Signification sportive des axes retenus**
-
-- **Dim 1 – vitesse / performance générale** : 100 m, 110 m haies, 400 m (coordonnées
-  négatives) opposés au saut en longueur, au poids et à la hauteur. Un athlète à droite de
-  l'axe est rapide et bon sauteur.
-- **Dim 2 – puissance / lancers** : poids et disque, avec le 400 m et le 1500 m. Elle oppose
-  les profils puissants (mais plus lents sur le tour de piste) aux profils plus légers.
-- **Dim 3 – endurance et perche** : 1500 m et saut à la perche.
-- **Dim 4 – javelot et perche**.
-
-La perche, le javelot et le 1500 m ont un cos² faible sur le plan (Dim 1, Dim 2) : ils ne sont
-bien représentés que sur les axes 3 et 4. C'est pourquoi on conserve 4 axes et non 2.
-
-```{r ind-plot, fig.height=5}
-fviz_pca_ind(acp, habillage = 13, repel = TRUE, addEllipses = TRUE)
-round(acp$quanti.sup$coord[, 1:2], 2)
-```
-
-**Variables supplémentaires** : `Points` est très corrélée à l'axe 1 et `Rank` en sens opposé ;
-l'axe 1 est donc un axe de « niveau global ». Les athlètes des Jeux Olympiques se placent en
-moyenne plus à droite que ceux du Decastar.
+**Pour la suite**, on travaille sur les coordonnées des athlètes sur ces 4 axes :
 
 ```{r coord-fact}
-F_acp <- acp$ind$coord[, 1:q]   # coordonnées factorielles retenues
+q <- 4
+F_acp <- res.pca$ind$coord[, 1:q]   # coordonnées factorielles retenues
+head(round(F_acp, 2))
 ```
+
+Les athlètes à faible cos² sur le plan 1-2 (par exemple Schoenbeck, Barras) s'expriment surtout
+sur les axes 3 et 4 : une classification sur le seul plan 1-2 les classerait mal, ce qui justifie
+de garder 4 axes.
 
 # Partie 3 – K-Means sur les variables initiales standardisées
 
@@ -227,7 +206,7 @@ séparation des groupes.
 
 # Partie 4 – K-Means après ACP (coordonnées factorielles)
 
-```{r choix-k-acp, fig.height=3.5}
+```{r choix-k-res.pca, fig.height=3.5}
 round(criteres(F_acp), 3)
 set.seed(123)
 fviz_nbclust(F_acp, kmeans, method = "silhouette", k.max = 6, nstart = 50)
@@ -311,7 +290,7 @@ perdre beaucoup d'inertie inter-classes.
 
 # Partie 6 – CAH après ACP
 
-```{r cah-acp, fig.height=5}
+```{r cah-res.pca, fig.height=5}
 d_acp   <- dist(F_acp)
 cah_acp <- hclust(d_acp, method = "ward.D2")
 fviz_dend(cah_acp, k = K, rect = TRUE, cex = 0.6,
@@ -332,7 +311,7 @@ adjustedRandIndex(cl_cah_init, cl_cah_acp)
 ```{r changeurs}
 change <- rownames(decathlon)[cl_cah_init != cl_cah_acp]
 change
-round(acp$ind$coord[change, 1:5], 2)
+round(res.pca$ind$coord[change, 1:5], 2)
 ```
 
 L'accord entre les deux CAH est faible (ARI =
@@ -437,7 +416,7 @@ boxplot(decathlon$Points ~ cl, col = c("#2E86AB", "#F6AE2D", "#E4572E"),
 *(Les moyennes standardisées ci-dessus : 0 = moyenne du jeu de données ; pour les courses, une
 valeur négative = plus rapide que la moyenne.)*
 
-- **Groupe 1 – « Polyvalents complets » (élite)** : les plus rapides (100 m, 110 m haies,
+- **Groupe 1 – « Polyvalents complets » (élite, dont Karpov, Sebrle et Clay)** : les plus rapides (100 m, 110 m haies,
   400 m), les meilleurs en longueur, hauteur, poids et disque. Ils ont le total de points le plus
   élevé et le meilleur rang moyen. Point faible
   relatif : le 1500 m, proche de la moyenne voire un peu lent.
@@ -477,7 +456,7 @@ premiers axes de l'ACP** :
 Limite à garder en tête : les silhouettes restent modestes. Les athlètes à faible silhouette
 sont des profils mixtes ; leur rattachement doit être confirmé par l'entraîneur.
 
-# Annexe – Informations de session
+# Annexe : informations de session
 
 ```{r session}
 sessionInfo()
