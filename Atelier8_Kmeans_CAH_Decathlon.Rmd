@@ -1,7 +1,7 @@
 ---
 title: "Atelier 8 : ACP, K-Means et CAH avec R"
 subtitle: "Profilage et segmentation des athlètes : jeu de données decathlon (FactoMineR)"
-author: "Yacine Lezoul"
+author: "Yacine Lezoul (n° étudiant 2748526) et Mouncif Bouchachi (n° étudiant 2753259)"
 date: "`r format(Sys.Date(), '%d %B %Y')`"
 output:
   html_document:
